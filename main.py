@@ -1,42 +1,59 @@
-import os
-import subprocess
-import tempfile
-from flask import Flask, request, jsonify, send_file
+# main.py
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, HttpUrl
+from docsend_client import DocSend, DocSendError
+import pytesseract
 
-app = Flask(__name__)
-API_KEY = os.environ.get("API_KEY", "change-me")
+app = FastAPI()
 
-@app.route("/health")
+
+@app.get("/health")
 def health():
     return {"ok": True}
 
-@app.route("/convert", methods=["POST"])
-def convert():
-    if request.headers.get("X-API-Key") != API_KEY:
-        return jsonify({"error": "unauthorized"}), 401
+class ScrapeRequest(BaseModel):
+    url: HttpUrl
+    email: str = "tobasum@g2cventures.com"
+    passcode: str | None = None
 
-    data = request.json or {}
-    url = data.get("url")
-    email = data.get("email", "")
-    passcode = data.get("passcode")
+class ScrapeResponse(BaseModel):
+    status: str
+    num_pages: int
+    extracted_text_markdown: str
+    error: str | None = None
 
-    if not url:
-        return jsonify({"error": "missing url"}), 400
+@app.post("/scrape", response_model=ScrapeResponse)
+def scrape(req: ScrapeRequest):
+    url = str(req.url)
 
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
-        out_path = f.name
-
-    cmd = ["docsend-to-pdf", url, "-o", out_path]
-    if email:
-        cmd += ["--email", email]
-    if passcode:
-        cmd += ["--passcode", passcode]
+    # Reject known-unsupported link shapes early
+    if "docsend.com" not in url and "docsend.dropbox.com" not in url:
+        raise HTTPException(400, "Custom subdomain DocSend links not supported in v1")
+    if "/s/" in url or "/spaces/" in url:
+        raise HTTPException(400, "DocSend Spaces / data rooms not supported")
 
     try:
-        result = subprocess.run(cmd, capture_output=True, timeout=240, text=True)
-        if result.returncode != 0:
-            return jsonify({"error": "conversion failed", "detail": result.stderr}), 500
-        return send_file(out_path, mimetype="application/pdf",
-                         as_attachment=True, download_name="deck.pdf")
-    except subprocess.TimeoutExpired:
-        return jsonify({"error": "timeout"}), 504
+        ds = DocSend(url)  # accepts the full view URL or a bare doc id
+        ds.fetch_meta()
+        ds.authorize(req.email, req.passcode)
+        ds.fetch_images()
+
+        # DocSend pages are images, so OCR is the only way to get text.
+        # We OCR each page image directly with Tesseract (no PDF text layer
+        # exists, which is why pymupdf-style extraction returns nothing here).
+        page_blocks = []
+        for i, img in enumerate(ds.images, start=1):
+            text = pytesseract.image_to_string(img).strip()
+            page_blocks.append(f"## Page {i}\n\n{text}")
+        md = "\n\n---\n\n".join(page_blocks)
+
+        return ScrapeResponse(
+            status="ok",
+            num_pages=ds.pages,
+            extracted_text_markdown=md,
+        )
+    except DocSendError as e:
+        # Auth/gating/invalid-link problems are the caller's fault, not ours.
+        raise HTTPException(422, f"DocSend access failed: {e}")
+    except Exception as e:
+        raise HTTPException(500, f"Scrape failed: {e}")
